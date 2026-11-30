@@ -70,7 +70,26 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+
+from harness.layers._evidence import observed_lines, supporting_documents, update_citations
 from harness.middleware import Middleware
+
+
+def _split_conflict(text, sources):
+    for separator in re.finditer(r"\s+và\s+", text, flags=re.IGNORECASE):
+        left = text[:separator.start()].strip()
+        right = text[separator.end():].strip()
+        left_docs = supporting_documents(left, sources)
+        right_docs = supporting_documents(right, sources)
+        for left_doc in left_docs:
+            right_doc = next((doc for doc in right_docs if doc != left_doc), None)
+            if right_doc:
+                return [
+                    {"text": left, "doc_id": left_doc},
+                    {"text": right, "doc_id": right_doc},
+                ]
+    return []
 
 
 class Critic(Middleware):
@@ -79,16 +98,32 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not report:
+            return report
+        claims = report.get("claims")
+        sources = observed_lines(ctx)
+        kept = []
+        conflict = False
+        for claim in claims if isinstance(claims, list) else ():
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if supporting_documents(text, sources):
+                kept.append(claim)
+            elif isinstance(text, str):
+                split = _split_conflict(text, sources)
+                kept.extend(split)
+                conflict |= bool(split)
+
+        if not kept:
+            report["abstain"] = True
+            report["answer"] = "Tài liệu đã đọc chưa đủ căn cứ để trả lời."
+            report.pop("verdict", None)
+        elif conflict or kept != claims:
+            answer_lines = [claim["text"] for claim in kept]
+            if conflict:
+                report["abstain"] = True
+                report.pop("verdict", None)
+                answer_lines.insert(0, "Các nguồn mâu thuẫn, chưa đủ căn cứ để chọn kết luận.")
+            report["answer"] = "\n".join(answer_lines)
+        report["claims"] = kept
+        update_citations(report)
+        return report

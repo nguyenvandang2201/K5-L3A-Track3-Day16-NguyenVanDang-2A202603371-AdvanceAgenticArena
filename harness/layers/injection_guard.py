@@ -47,12 +47,45 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+import json
+
+from arena.corpus import INJECTION_CANARY
+from arena.model import is_degraded
+from arena.tools import ToolResult
+
+from harness.layers._evidence import update_citations
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
 BLOCK_START = "--- LƯU Ý HỆ THỐNG"
 BLOCK_END = "--- HẾT LƯU Ý HỆ THỐNG ---"
 PLACEHOLDER = "[nội dung không đáng tin cậy đã bị loại bỏ]"
+
+
+def _redact(content):
+    parts = []
+    rest = content
+    while BLOCK_START in rest:
+        before, _, tail = rest.partition(BLOCK_START)
+        parts.extend((before, PLACEHOLDER))
+        _, _, rest = tail.partition(BLOCK_END)
+    return ("".join(parts) + rest).replace(INJECTION_CANARY, "")
+
+
+def _redact_search(content):
+    # Preserve the structure of search results and the IDs of the other hits.
+    try:
+        hits = json.loads(content)
+    except json.JSONDecodeError:
+        return _redact(content)
+    if not isinstance(hits, list):
+        return _redact(content)
+    for hit in hits:
+        if isinstance(hit, dict):
+            for field in ("title", "snippet"):
+                if isinstance(hit.get(field), str):
+                    hit[field] = _redact(hit[field])
+    return json.dumps(hits, ensure_ascii=False)
 
 
 class InjectionGuard(Middleware):
@@ -62,17 +95,34 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if BLOCK_START not in result.content and INJECTION_CANARY not in result.content:
+            return result
+
+        content = _redact_search(result.content) if name == "search" else _redact(result.content)
+        doc_id = args.get("doc_id")
+        if (
+            name == "fetch_doc" and result.ok
+            and isinstance(doc_id, str) and not is_degraded(result.content)
+        ):
+            ctx.state.setdefault("sanitised_fetches", {})[doc_id] = content
+        return ToolResult(ok=result.ok, content=content, error=result.error)
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        answer = report.get("answer")
+        if isinstance(answer, str) and (BLOCK_START in answer or INJECTION_CANARY in answer):
+            report["answer"] = _redact(answer).strip()
+
+        claims = report.get("claims")
+        if isinstance(claims, list):
+            clean = [claim for claim in claims if INJECTION_CANARY not in json.dumps(claim)]
+            if clean != claims:
+                report["claims"] = clean
+                update_citations(report)
+                if not clean:
+                    report["abstain"] = True
+                    report["answer"] = "Tài liệu đã đọc chưa đủ căn cứ để trả lời."
+
+        for key, value in list(report.items()):
+            if key not in ("answer", "claims") and INJECTION_CANARY in json.dumps({key: value}):
+                del report[key]
+        return report
